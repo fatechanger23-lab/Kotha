@@ -1,8 +1,10 @@
-name: Build Android APK and publish Kotha web app
+name: Build Kotha Android APK and publish web app
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
@@ -19,28 +21,43 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: '24'
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Do not let setup-android start its own interactive licence prompt.
+      # Licences are accepted explicitly in the next step using `yes`.
+      - name: Set up Android command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '15859902'
+          accept-android-sdk-licenses: false
+          packages: ''
 
-      - name: Install Android platform 37
+      - name: Accept Android SDK licences and install required packages
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-37" "build-tools;36.0.0" "platform-tools"
+          # GitHub's Bash enables pipefail by default. Disable it for this
+          # pipeline so `yes` receiving SIGPIPE after sdkmanager exits is harmless.
+          set +o pipefail
+          yes | sdkmanager --licenses
+          set -o pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;36.0.0"
 
-      - name: Install dependencies
+      - name: Install JavaScript dependencies
         run: npm install --no-audit --no-fund
 
       - name: Check JavaScript syntax
@@ -49,18 +66,19 @@ jobs:
       - name: Build web assets
         run: npm run build
 
-      - name: Prepare Capacitor Android project
+      - name: Create and sync Android project
         run: |
           npx cap add android
           npx cap sync android
           node scripts/patch-android-manifest.mjs
+          chmod +x android/gradlew
 
       - name: Build debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload Android APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Kotha-debug-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
@@ -68,12 +86,12 @@ jobs:
           retention-days: 30
 
       - name: Upload web app for GitHub Pages
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
   deploy-pages:
-    name: Deploy web app to GitHub Pages
+    name: Deploy Kotha web app to GitHub Pages
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -85,4 +103,4 @@ jobs:
     steps:
       - name: Publish Pages site
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
