@@ -1,73 +1,85 @@
-name: Build Kotha Android APK
-
+name: Build Kotha (Android + Windows)
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
-
 permissions:
-  contents: read
-
-concurrency:
-  group: kotha-android-${{ github.ref }}
-  cancel-in-progress: true
-
+  contents: write
 jobs:
-  build:
-    name: Build debug APK
+  android:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
+    timeout-minutes: 45
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    defaults:
+      run: { shell: bash }
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      # v4 accepts SDK licences non-interactively and installs requested packages.
-      # Do not add a separate `yes | sdkmanager --licenses` command.
-      - name: Set up Android SDK, accept licences, and install packages
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
-          packages: 'platform-tools platforms;android-37 build-tools;36.0.0'
-
-      - name: Install npm dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Check JavaScript
-        run: npm run check
-
-      - name: Build web assets
-        run: npm run build
-
-      - name: Generate and sync Android project
+      - uses: actions/checkout@v5
+      - &unzip
+        name: Unzip project
         run: |
+          zip=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          [ -n "$zip" ] || { echo "::error::Upload the Kotha ZIP to the repository root"; exit 1; }
+          7z x "$zip" -o_src -y > /dev/null
+          dir=_src
+          [ -f "$dir/package.json" ] || dir=$(dirname "$(ls _src/*/package.json | head -n 1)")
+          mv "$dir" _app
+      - uses: actions/setup-node@v5
+        with: { node-version: '24', package-manager-cache: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '21' }
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+      - name: Build APK
+        working-directory: _app
+        run: |
+          npm install --no-audit --no-fund
+          npm run check
+          npm run build
           npx cap add android
           npx cap sync android
           node scripts/patch-android-manifest.mjs
+          rm -rf android/app/src/main/res/mipmap-*
+          cp -r resources/android/res/. android/app/src/main/res/
+          sed -i -E "s/versionCode( *=)? *[0-9]+/versionCode\1 ${GITHUB_RUN_NUMBER}/" android/app/build.gradle
           chmod +x android/gradlew
+          (cd android && ./gradlew assembleDebug --no-daemon --stacktrace)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks signing/debug.keystore --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out Kotha-Android.apk android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v6
+        with: { name: android, path: _app/Kotha-Android.apk, if-no-files-found: error }
 
-      - name: Build debug APK
-        working-directory: android
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@v5
+      - *unzip
+      - uses: actions/setup-node@v5
+        with: { node-version: '24', package-manager-cache: false }
+      - name: Build Windows installer
+        working-directory: _app
+        run: |
+          npm install --no-audit --no-fund
+          npm run check
+          npm run build
+          npx electron-builder --win nsis --x64 --publish never
+      - uses: actions/upload-artifact@v6
+        with: { name: windows, path: _app/release/Kotha-Windows-Setup.exe, if-no-files-found: error }
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Kotha-debug-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
+  release:
+    needs: [android, windows]
+    if: ${{ !cancelled() && (needs.android.result == 'success' || needs.windows.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with: { path: out, merge-multiple: true }
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="kotha-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "Kotha build $GITHUB_RUN_NUMBER" --notes "Android: Kotha-Android.apk | Windows: Kotha-Windows-Setup.exe" \
+            || gh release upload "$tag" out/* --clobber --repo "$GITHUB_REPOSITORY"
